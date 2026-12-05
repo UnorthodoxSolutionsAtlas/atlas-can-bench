@@ -1,0 +1,4 @@
+Main-Class: atlas.canbench.CanBench
+Enable-Native-Access: ALL-UNNAMED
+Implementation-Title: ATLAS CAN Bench
+Implementation-Version: 1.0
