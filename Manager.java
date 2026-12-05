@@ -190,7 +190,7 @@ public final class Manager {
         }
         // a new node found from its status frame (3 frames with a changing counter)
         String type = null;
-        if (off == 0x01 && d.length == 8 && ((d[6] & 0xFF) == 2 || (d[6] & 0xFF) == 4)) type = Devices.typeForFormat(d[6] & 0xFF);
+        if (off == 0x01 && d.length == 8 && ((d[6] & 0xFF) == 1 || (d[6] & 0xFF) == 2 || (d[6] & 0xFF) == 4)) type = Devices.typeForFormat(d[6] & 0xFF);
         else if (off == 0x01 && d.length == 6) type = "DO";
         else if (off == 0x10 && d.length == 8 && ((d[5] & 0xFF) == 5 || (d[5] & 0xFF) == 6) && (d[4] & 0xFF) == node) type = Devices.typeForFormat(d[5] & 0xFF);
         if (type != null) {

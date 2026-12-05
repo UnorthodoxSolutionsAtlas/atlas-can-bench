@@ -3,9 +3,10 @@ package atlas.canbench;
 import atlas.canbench.Devices.AIONode;
 import atlas.canbench.Devices.AONode;
 import atlas.canbench.Devices.Device;
+import atlas.canbench.Devices.IONode;
 import atlas.canbench.Devices.Msg;
 import atlas.canbench.Devices.Range;
-import atlas.canbench.Devices.RelayNode;
+import atlas.canbench.Devices.RelayLike;
 import atlas.canbench.Devices.TCNode;
 
 import javax.swing.*;
@@ -123,7 +124,7 @@ final class HardwareTab extends JPanel {
     void addManual(int node) {
         JComboBox<String> ty = new JComboBox<>();
         List<String> types = new ArrayList<>();
-        for (String t : Devices.TYPES) if (!t.equals("IO")) { ty.addItem(Devices.titleOf(t)); types.add(t); }
+        for (String t : Devices.TYPES) if (!t.equals("BOARD")) { ty.addItem(Devices.titleOf(t)); types.add(t); }
         JSpinner nd = new JSpinner(new SpinnerNumberModel(Math.max(1, Math.min(7, node)), 1, 7, 1));
         JPanel p = new JPanel(new GridLayout(0, 2, 6, 6));
         p.add(new JLabel("Board")); p.add(ty); p.add(new JLabel("Node ID (DIP / stored ID)")); p.add(nd);
@@ -156,7 +157,8 @@ final class HardwareTab extends JPanel {
         if (d instanceof AONode ao) v.add(aoControls(ao));
         if (d instanceof AIONode aio) v.add(aioControls(aio));
         if (d instanceof TCNode tc) v.add(tcControls(tc));
-        if (d instanceof RelayNode rn) v.add(relayControls(rn));
+        if (d instanceof IONode io) { v.add(ioInputControls(io)); v.add(ioOutputControls(io)); }
+        if (d instanceof RelayLike rn) v.add(relayControls(rn));
         if (d.hasUid()) {
             JPanel g = group("Node ID");
             JSpinner sp = new JSpinner(new SpinnerNumberModel(d.node, 1, 7, 1));
@@ -196,11 +198,11 @@ final class HardwareTab extends JPanel {
             if (!bad) s.append("<br><span style='color:#1e8449'>No errors</span>");
         }
         msgLbl.setText(s.append("</html>").toString());
-        if (d instanceof RelayNode rn) {
+        if (d instanceof RelayLike rn) {
             for (int k = 0; k < relayB.size(); k++) {
-                boolean actual = (rn.state >> k & 1) != 0;
+                boolean actual = (rn.relayState() >> k & 1) != 0;
                 JToggleButton b = relayB.get(k);
-                if (!rn.drive) b.setSelected(actual);
+                if (!rn.relayDrive()) b.setSelected(actual);
                 b.setBackground(actual ? new Color(0x27AE60) : null);
                 b.setForeground(actual ? Color.WHITE : Color.DARK_GRAY);
             }
@@ -282,29 +284,86 @@ final class HardwareTab extends JPanel {
         return g;
     }
 
-    JPanel relayControls(RelayNode d) {
+    JPanel relayControls(RelayLike d) {
         JPanel g = group("Relay outputs");
         JPanel grid = new JPanel(new GridLayout(0, 8, 4, 4));
-        for (int k = 0; k < d.nout; k++) {
+        for (int k = 0; k < d.nout(); k++) {
             final int kk = k;
             JToggleButton b = new JToggleButton("DO" + (k + 1)); b.setMargin(new Insets(4, 2, 4, 2)); b.setFocusPainted(false);
-            b.addActionListener(e -> { if (d.drive) d.cmd = b.isSelected() ? d.cmd | (1 << kk) : d.cmd & ~(1 << kk); else b.setSelected(!b.isSelected()); });
+            b.addActionListener(e -> {
+                if (d.relayDrive()) d.relayCmd(b.isSelected() ? d.relayCmd() | (1 << kk) : d.relayCmd() & ~(1 << kk)); else b.setSelected(!b.isSelected());
+            });
             grid.add(b); relayB.add(b);
         }
         g.add(grid, at(0, 0, 2));
-        JCheckBox drive = new JCheckBox("Drive relays from this PC (sends the full state every 100 ms)", d.drive);
+        JCheckBox drive = new JCheckBox("Drive relays from this PC (sends the full state every 100 ms)", d.relayDrive());
         drive.setToolTipText("<html>Leave off when Atlas is driving this node - two senders would fight.<br>"
                 + "When you untick it the board's failsafe turns every relay off 0.5 s later.</html>");
         drive.addActionListener(e -> {
-            if (drive.isSelected() && !d.drive) d.cmd = d.state;      // start from what the board has on now: no bump
-            d.drive = drive.isSelected();
-            for (int k = 0; k < relayB.size(); k++) { relayB.get(k).setEnabled(d.drive); relayB.get(k).setSelected(((d.drive ? d.cmd : d.state) >> k & 1) != 0); }
+            if (drive.isSelected() && !d.relayDrive()) d.relayCmd(d.relayState());      // start from what the board has on now: no bump
+            d.relayDrive(drive.isSelected());
+            for (int k = 0; k < relayB.size(); k++) {
+                relayB.get(k).setEnabled(d.relayDrive());
+                relayB.get(k).setSelected(((d.relayDrive() ? d.relayCmd() : d.relayState()) >> k & 1) != 0);
+            }
         });
-        for (JToggleButton b : relayB) b.setEnabled(d.drive);
+        for (JToggleButton b : relayB) b.setEnabled(d.relayDrive());
         g.add(drive, at(0, 1));
         JButton off = new JButton("All off");
-        off.addActionListener(e -> { if (d.drive) { d.cmd = 0; for (JToggleButton b : relayB) b.setSelected(false); } });
+        off.addActionListener(e -> { if (d.relayDrive()) { d.relayCmd(0); for (JToggleButton b : relayB) b.setSelected(false); } });
         GridBagConstraints c = at(1, 1); c.fill = GridBagConstraints.NONE; c.anchor = GridBagConstraints.EAST; g.add(off, c);
+        return g;
+    }
+
+    /** I/O node: voltage / 4-20 mA per analog input (saved in the node), and clearing tripped channels. */
+    JPanel ioInputControls(IONode d) {
+        JPanel g = group("Analog inputs: voltage or 4-20 mA");
+        JPanel grid = new JPanel(new GridLayout(0, 8, 4, 4));
+        List<JCheckBox> boxes = new ArrayList<>();
+        for (int k = 0; k < 16; k++) {
+            JCheckBox cb = new JCheckBox("AI" + (k + 1), (d.maMask >> k & 1) != 0);
+            cb.setToolTipText("Ticked = 4-20 mA (249 ohm shunt switched in), unticked = 0-10 V");
+            grid.add(cb); boxes.add(cb);
+        }
+        g.add(new JLabel("Tick the channels that read 4-20 mA:"), at(0, 0, 3));
+        g.add(grid, at(0, 1, 3));
+        JButton send = new JButton("Send modes");
+        send.addActionListener(e -> { int m = 0; for (int k = 0; k < 16; k++) if (boxes.get(k).isSelected()) m |= 1 << k; d.sendAiConfig(mgr::send, m, false); });
+        JButton read = new JButton("Read from board");
+        read.addActionListener(e -> { for (int k = 0; k < 16; k++) boxes.get(k).setSelected((d.maMask >> k & 1) != 0); });
+        JButton clear = new JButton("Clear trips");
+        clear.setToolTipText("A 4-20 mA channel that read over 25 mA was switched back to voltage. Fix the wiring first.");
+        clear.addActionListener(e -> {
+            int m = 0; for (int k = 0; k < 16; k++) if (boxes.get(k).isSelected()) m |= 1 << k;
+            d.sendAiConfig(mgr::send, m, true);
+        });
+        g.add(read, at(0, 2)); g.add(send, at(1, 2)); g.add(clear, at(2, 2));
+        g.add(new JLabel("<html>The node saves the modes in its flash memory and starts with them after a restart.</html>"), at(0, 3, 3));
+        return g;
+    }
+
+    /** I/O node: AO1-AO4 setpoints. The output ranges themselves are set in the node's main.py. */
+    JPanel ioOutputControls(IONode d) {
+        JPanel g = group("Analog outputs (DAC box)");
+        g.add(new JLabel("<html><b>Output</b></html>"), at(0, 0)); g.add(new JLabel("<html><b>Unit</b></html>"), at(1, 0)); g.add(new JLabel("<html><b>Setpoint</b></html>"), at(2, 0));
+        for (int k = 0; k < 4; k++) {
+            final int kk = k;
+            g.add(new JLabel("AO" + (k + 1)), at(0, k + 1));
+            JComboBox<String> unit = new JComboBox<>(new String[] {"V", "mA"});
+            unit.setSelectedIndex(d.aoMilliamps[k] ? 1 : 0);
+            unit.setToolTipText("Match the mode set for this output in the node's main.py (AO_CHANNELS)");
+            JSpinner sp = new JSpinner(new SpinnerNumberModel(d.aoSet[k], -12.0, 24.0, 0.1));
+            sp.setEditor(new JSpinner.NumberEditor(sp, "0.000"));
+            unit.addActionListener(e -> { d.aoMilliamps[kk] = unit.getSelectedIndex() == 1; d.ch("AO" + (kk + 1)).unit = d.aoMilliamps[kk] ? "mA" : "V"; });
+            sp.addChangeListener(e -> d.aoSet[kk] = ((Number) sp.getValue()).doubleValue());
+            g.add(unit, at(1, k + 1)); g.add(sp, at(2, k + 1));
+        }
+        JCheckBox drive = new JCheckBox("Drive outputs from this PC (sends setpoints every 100 ms)", d.aoDrive);
+        drive.setToolTipText("<html>Leave off when Atlas is driving this node - two senders would fight.<br>"
+                + "When you untick it every output goes to its safe value 0.5 s later.</html>");
+        drive.addActionListener(e -> d.aoDrive = drive.isSelected());
+        g.add(drive, at(0, 5, 3));
+        g.add(new JLabel("<html>Output ranges (0-10 V, +-10 V, 4-20 mA ...) and safe values are set in the node's main.py.</html>"), at(0, 6, 3));
         return g;
     }
 }

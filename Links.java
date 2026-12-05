@@ -332,7 +332,7 @@ public final class Links {
     }
 
     // ============================================================================================ simulator
-    /** Virtual bus with fake nodes: AIO 1, DAC 2, TC 3, relays 4, ADC 6, plus an unknown sender at 0x555. */
+    /** Virtual bus with fake nodes: AIO 1, DAC 2, TC 3, relays 4, ADC 6, I/O 7, plus an unknown sender at 0x555. */
     public static final class SimLink implements Link {
         final Queue<Frame> q; volatile boolean running = true; long tx; final Thread th; final List<SimNode> nodes = new ArrayList<>();
 
@@ -340,7 +340,7 @@ public final class Links {
             this.q = q;
             nodes.add(new SimAO(1, 6, 4, new byte[] {(byte) 0xE6, 0x61, 0x1C, 0x2A, 0x07, 0x31}));
             nodes.add(new SimAO(2, 5, 8, new byte[] {(byte) 0xE6, 0x61, 0x1C, 0x2A, 0x09, 0x52}));
-            nodes.add(new SimTC(3)); nodes.add(new SimRelay(4)); nodes.add(new SimADC(6)); nodes.add(new SimUnknown());
+            nodes.add(new SimTC(3)); nodes.add(new SimRelay(4)); nodes.add(new SimADC(6)); nodes.add(new SimIO(7)); nodes.add(new SimUnknown());
             th = new Thread(this::run, "sim"); th.setDaemon(true); th.start();
         }
 
@@ -356,7 +356,7 @@ public final class Links {
 
         @Override public synchronized void send(int id, byte[] data) { tx++; for (SimNode n : nodes) n.rx(Manager.now(), id, data, this::emit); }
         @Override public void close() { running = false; try { th.join(300); } catch (InterruptedException ignored) {} }
-        @Override public String name() { return "Simulator (AIO 1, DAC 2, TC 3, relays 4, ADC 6)"; }
+        @Override public String name() { return "Simulator (AIO 1, DAC 2, TC 3, relays 4, ADC 6, I/O 7)"; }
         @Override public long txCount() { return tx; }
     }
 
@@ -490,6 +490,57 @@ public final class Links {
             if (id == node << 8 && d.length >= 4) {
                 int mask = (d[0] & 0xFF) | (d[1] & 0xFF) << 8, val = (d[2] & 0xFF) | (d[3] & 0xFF) << 8;
                 state = (state & ~mask) | (val & mask); last = now; tripped = false; status(e);
+            }
+        }
+    }
+
+    /** I/O node Rev A: same frames as its main.py (format 1). */
+    static final class SimIO extends SimNode {
+        final int node; int state, ma = 0x0003, tripped, di, diChanges, dc; boolean relayFs = true, aoFs = true; double lastRelay = -1e9, lastAo = -1e9;
+        final byte[] uid = {(byte) 0xE6, 0x61, 0x1C, 0x2A, 0x0B, 0x77};
+        SimIO(int node) { this.node = node; }
+        void status(Emit e) {
+            int b = node << 8;
+            int flags = (relayFs ? 1 : 0) | (aoFs ? 0x40 : 0);
+            e.emit(b + 1, new byte[] {(byte) flags, (byte) state, (byte) (state >> 8), (byte) 0xFF, 0, 100, 1, (byte) counter});
+            e.emit(b + 5, new byte[] {(byte) ma, (byte) (ma >> 8), (byte) tripped, (byte) (tripped >> 8)});
+            counter = (counter + 1) & 0xFF;
+        }
+        @Override void tick(double now, Emit e) {
+            int b = node << 8;
+            if (!relayFs && now - lastRelay > 0.5) { relayFs = true; state = 0; status(e); }
+            if (!aoFs && now - lastAo > 0.5) { aoFs = true; status(e); }
+            if (due("st", now, 0.1)) status(e);
+            int ndi = (int) (now / 2) % 2 == 0 ? 0x0005 : 0x0102;        // a few inputs toggling every 2 s
+            if (ndi != di) { di = ndi; diChanges++; next.put("di", 0.0); }
+            if (due("di", now, 0.05)) { e.emit(b + 4, new byte[] {(byte) di, (byte) (di >> 8), (byte) diChanges, (byte) (diChanges >> 8), (byte) dc}); dc = (dc + 1) & 0xFF; }
+            if (due("ai", now, 0.05)) {
+                for (int f = 0; f < 8; f++) {
+                    int[] v = new int[2];
+                    for (int j = 0; j < 2; j++) {
+                        int k = 2 * f + j; double x;
+                        if ((ma >> k & 1) != 0) x = 12 + 6 * Math.sin(2 * Math.PI * 0.1 * now + k);      // mA
+                        else if (k == 2) x = 5 + 4.5 * Math.sin(2 * Math.PI * 0.2 * now);
+                        else x = 0.6 * k + 0.002 * rnd.nextGaussian();
+                        v[j] = (int) (x * 1e6);
+                    }
+                    e.emit(b + 0x10 + f, i32s(v[0], v[1]));
+                }
+            }
+        }
+        @Override void rx(double now, int id, byte[] d, Emit e) {
+            int b = node << 8;
+            if (id == 0x7F0 && d.length >= 1 && d[0] == 1) {
+                byte[] r = new byte[8]; r[0] = (byte) node; r[1] = 1; System.arraycopy(uid, 0, r, 2, 6); e.emit(0x7F1, r);
+            } else if (id == b && d.length >= 4) {
+                int mask = (d[0] & 0xFF) | (d[1] & 0xFF) << 8, val = (d[2] & 0xFF) | (d[3] & 0xFF) << 8;
+                state = (state & ~mask) | (val & mask); lastRelay = now; relayFs = false; status(e);
+            } else if (id == b + 2 && d.length >= 2) {
+                lastAo = now; if (aoFs) { aoFs = false; status(e); }
+            } else if (id == b + 3 && d.length >= 2) {
+                ma = (d[0] & 0xFF) | (d[1] & 0xFF) << 8;
+                if (d.length >= 3 && (d[2] & 1) != 0) tripped = 0;
+                status(e);
             }
         }
     }

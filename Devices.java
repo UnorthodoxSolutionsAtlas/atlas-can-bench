@@ -375,15 +375,26 @@ public final class Devices {
     /** Picks the board type from an identity frame: model 0 with only DO channels = relay node. */
     static String typeFromIdentity(byte[] d) {
         int dout = u8(d, 2), di = u8(d, 3), ai = u8(d, 4), ao = u8(d, 5), model = u8(d, 6);
-        return (model == 0 && dout > 0 && di == 0 && ai == 0 && ao == 0) ? "DO" : "IO";
+        return (model == 0 && dout > 0 && di == 0 && ai == 0 && ao == 0) ? "DO" : "BOARD";
     }
 
     // ============================================================================================ relays
+    /** Anything with 16 relay outputs driven by [mask lo, hi, state lo, hi] on BASE+0 (relay node, I/O node). */
+    public interface RelayLike {
+        int nout(); int relayState(); boolean relayDrive(); void relayDrive(boolean on); int relayCmd(); void relayCmd(int v);
+    }
+
     /** Digital output node: command BASE+0 [mask lo, hi, state lo, hi], status BASE+1 (DLC 6), identity BASE+8. */
-    public static final class RelayNode extends Device {
+    public static final class RelayNode extends Device implements RelayLike {
         public final Identity ident = new Identity();
         public int nout = 16, state, rec; public boolean tripped = true, drive; public int cmd; double lastTx;
         RelayNode(int node, byte[] uid) { super(node, uid); }
+        @Override public int nout() { return nout; }
+        @Override public int relayState() { return state; }
+        @Override public boolean relayDrive() { return drive; }
+        @Override public void relayDrive(boolean on) { drive = on; }
+        @Override public int relayCmd() { return cmd; }
+        @Override public void relayCmd(int v) { cmd = v; }
         @Override public String type() { return "DO"; }
         @Override public String title() { return "Digital output node (relays)"; }
         @Override void build() {
@@ -431,13 +442,13 @@ public final class Devices {
     }
 
     /** A board that announces itself on BASE+8 but whose frame layout this program doesn't know yet. */
-    public static final class IONode extends Device {
+    public static final class BoardNode extends Device {
         public final Identity ident = new Identity();
-        IONode(int node, byte[] uid) { super(node, uid); }
-        @Override public String type() { return "IO"; }
+        BoardNode(int node, byte[] uid) { super(node, uid); }
+        @Override public String type() { return "BOARD"; }
         @Override public String title() {
-            if (ident.counts == null) return "I/O board (layout not known yet)";
-            return String.format("I/O board DO%d DI%d AI%d AO%d, model %d (layout not known)",
+            if (ident.counts == null) return "Board (layout not known yet)";
+            return String.format("Board DO%d DI%d AI%d AO%d, model %d (layout not known)",
                     ident.counts[0], ident.counts[1], ident.counts[2], ident.counts[3], ident.model);
         }
         @Override void build() {}
@@ -452,8 +463,116 @@ public final class Devices {
         }
     }
 
+    // ============================================================================================ I/O node
+    /** CAN I/O node Rev A: 16 AI (V or 4-20 mA per channel), 16 DI, 16 relay outputs, 4 AO.
+     *  Atlas -> node: BASE+0 relays [mask, state] (same as the relay node), BASE+2 AO1-AO4 int16 mV / uA,
+     *                 BASE+3 AI config [mA mask lo, hi, bit0 = clear trips] (saved in the node's flash).
+     *  node -> Atlas: BASE+1 status (DLC 8, format 1), BASE+4 DI (DLC 5), BASE+5 AI modes (DLC 4),
+     *                 BASE+0x10..0x17 AI data 2x int32 (V x 1e6 or mA x 1e6). Both outputs fail safe after 500 ms. */
+    public static final class IONode extends Device implements RelayLike {
+        public int state, found, scans, maMask, tripped, di, diChanges;
+        public boolean drive, aoDrive; public int cmd; double lastTx, lastAo;
+        public final double[] aoSet = new double[4];
+        public final boolean[] aoMilliamps = {false, false, true, true};   // the firmware's default AO modes
+        IONode(int node, byte[] uid) { super(node, uid); }
+        @Override public String type() { return "IO"; }
+        @Override public String title() { return "I/O node (16 AI, 16 DI, 16 DO, 4 AO)"; }
+        @Override public int nout() { return 16; }
+        @Override public int relayState() { return state; }
+        @Override public boolean relayDrive() { return drive; }
+        @Override public void relayDrive(boolean on) { drive = on; }
+        @Override public int relayCmd() { return cmd; }
+        @Override public void relayCmd(int v) { cmd = v; }
+
+        @Override void build() {
+            for (int k = 0; k < 16; k++) add("AI" + (k + 1), "V", "in", 4);
+            for (int k = 0; k < 16; k++) { add("DI" + (k + 1), "", "in", 0); ch("DI" + (k + 1)).digital = true; }
+            for (int k = 0; k < 16; k++) { add("DO" + (k + 1), "", "out", 0); ch("DO" + (k + 1)).digital = true; }
+            for (int k = 0; k < 4; k++) add("AO" + (k + 1), k < 2 ? "V" : "mA", "out", 3);   // runs before the fields are set: firmware defaults
+        }
+
+        @Override boolean handle(int off, byte[] d, double t) {
+            if (off == 0x01 && d.length == 8 && u8(d, 6) == 1) {
+                flags = u8(d, 0); state = u16(d, 1); found = u8(d, 3); tec = u8(d, 4); scans = u8(d, 5); counter = u8(d, 7);
+                for (int k = 0; k < 16; k++) ch("DO" + (k + 1)).set((double) (state >> k & 1), t);
+                boolean aoSafe = (flags & 0x40) != 0;
+                for (int k = 0; k < 4; k++) {
+                    Channel c = ch("AO" + (k + 1)); c.unit = aoMilliamps[k] ? "mA" : "V";
+                    if ((found >> k & 1) == 0) c.set(null, t, "not found");
+                    else if (aoSafe) c.set(null, t, "SAFE");
+                    else if (aoDrive) c.set(aoSet[k], t);        // driven by another program: value not reported
+                }
+                return true;
+            }
+            if (off == 0x04 && d.length == 5) {
+                di = u16(d, 0); diChanges = u16(d, 2);
+                for (int k = 0; k < 16; k++) ch("DI" + (k + 1)).set((double) (di >> k & 1), t);
+                return true;
+            }
+            if (off == 0x05 && d.length == 4) { maMask = u16(d, 0); tripped = u16(d, 2); return true; }
+            if (off >= 0x10 && off <= 0x17 && d.length == 8) {
+                int k = 2 * (off - 0x10);
+                for (int j = 0; j < 2; j++) {
+                    int v = i32(d, 4 * j), n = k + j;
+                    Channel c = ch("AI" + (n + 1));
+                    c.unit = (maMask >> n & 1) != 0 ? "mA" : "V";
+                    if (v == NO_DATA32) c.set(null, t, ((found >> (4 + n / 4)) & 1) == 0 ? "ADC missing" : "read failed");
+                    else if ((tripped >> n & 1) != 0) c.set(v / 1e6, t, "TRIPPED");
+                    else c.set(v / 1e6, t);
+                }
+                return true;
+            }
+            return false;
+        }
+
+        @Override public List<Msg> messages() {
+            List<Msg> m = new ArrayList<>();
+            if ((flags & 0x01) != 0) m.add(new Msg("Relay failsafe: no relay command for 500 ms (or never commanded) - all relays off", 1));
+            if ((flags & 0x40) != 0) m.add(new Msg("AO failsafe: no setpoint for 500 ms (or never sent) - outputs at their safe values", 1));
+            m.addAll(canFlagMsgs(flags, tec));
+            if ((flags & 0x08) != 0) m.add(new Msg("Receive overflow since last status (commands may have been missed)", 1));
+            if ((flags & 0x10) != 0) m.add(new Msg("DAC I2C write failed", 2));
+            if ((flags & 0x20) != 0) m.add(new Msg("ADC I2C read failed", 2));
+            if ((flags & 0x80) != 0) m.add(new Msg("V/mA expander not found - every AI stays in voltage mode", 2));
+            for (int k = 0; k < 4; k++) if ((found >> k & 1) == 0) m.add(new Msg("AO" + (k + 1) + " DAC module not found", 2));
+            for (int c = 0; c < 4; c++) if ((found >> (4 + c) & 1) == 0) m.add(new Msg("ADC for AI" + (4 * c + 1) + "-AI" + (4 * c + 4) + " not found", 2));
+            if (tripped != 0) m.add(new Msg("Over 25 mA, switched back to voltage: " + list("AI", tripped) + " - fix the wiring, then Clear trips", 2));
+            m.add(new Msg("Current (mA) mode: " + list("AI", maMask), 0));
+            m.add(new Msg("Relays on: " + list("DO", state) + "   Inputs on: " + list("DI", di), 0));
+            m.add(new Msg(scans + " full AI scans/s", 0));
+            return m;
+        }
+
+        static String list(String p, int mask) {
+            StringBuilder s = new StringBuilder();
+            for (int k = 0; k < 16; k++) if ((mask >> k & 1) != 0) s.append(s.length() > 0 ? ", " : "").append(p).append(k + 1);
+            return s.length() > 0 ? s.toString() : "none";
+        }
+
+        /** AI1-AI16 current-mode mask (bit set = 4-20 mA); clear = also clear tripped channels. */
+        public void sendAiConfig(Sender s, int mask, boolean clear) {
+            s.send(base() + 3, new byte[] {(byte) mask, (byte) (mask >> 8), (byte) (clear ? 1 : 0)});
+        }
+
+        @Override void periodic(double now, Sender send) {
+            if (drive && now - lastTx >= 0.1) {
+                lastTx = now;
+                send.send(base(), new byte[] {(byte) 0xFF, (byte) 0xFF, (byte) cmd, (byte) (cmd >> 8)});
+            }
+            if (aoDrive && now - lastAo >= 0.1) {
+                lastAo = now;
+                byte[] b = new byte[8];
+                for (int k = 0; k < 4; k++) {
+                    int v = (int) Math.round(Math.max(-32.767, Math.min(32.767, aoSet[k])) * 1000);   // mV or uA
+                    b[2 * k] = (byte) v; b[2 * k + 1] = (byte) (v >> 8);
+                }
+                send.send(base() + 2, b);
+            }
+        }
+    }
+
     // ============================================================================================ registry
-    public static final String[] TYPES = {"AIO", "DAC", "TC", "ADC", "DO", "IO"};
+    public static final String[] TYPES = {"IO", "AIO", "DAC", "TC", "ADC", "DO", "BOARD"};
 
     public static Device create(String type, int node, byte[] uid) {
         return switch (type) {
@@ -463,13 +582,14 @@ public final class Devices {
             case "ADC" -> new ADCNode(node, uid);
             case "DO" -> new RelayNode(node, uid);
             case "IO" -> new IONode(node, uid);
+            case "BOARD" -> new BoardNode(node, uid);
             default -> null;
         };
     }
 
     /** Board type for a data-format byte (status / who's-there reply), or null. */
     static String typeForFormat(int fmt) {
-        return switch (fmt) { case 6 -> "AIO"; case 5 -> "DAC"; case 4 -> "TC"; case 2 -> "ADC"; default -> null; };
+        return switch (fmt) { case 6 -> "AIO"; case 5 -> "DAC"; case 4 -> "TC"; case 2 -> "ADC"; case 1 -> "IO"; default -> null; };
     }
 
     public static String titleOf(String type) { Device d = create(type, 1, null); return d == null ? type : d.title(); }

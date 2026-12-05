@@ -28,7 +28,7 @@ import java.util.Queue;
  * Run:  java --enable-native-access=ALL-UNNAMED -jar AtlasCanBench.jar      (add --sim to start in the simulator)
  */
 public final class CanBench extends JFrame {
-    public static final String APP = "ATLAS CAN Bench", VERSION = "1.0";
+    public static final String APP = "ATLAS CAN Bench", VERSION = "1.1";
     public static final Color RED = new Color(0xC0392B), GREEN = new Color(0x1E8449), GREY = new Color(0x909090), AMBER = new Color(0xB8860B);
 
     final Manager.Config cfg;
