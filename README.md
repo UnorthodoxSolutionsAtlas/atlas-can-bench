@@ -2,7 +2,7 @@
 
 PC tool for ATLAS CAN nodes: find the nodes on the bus, watch every channel live, graph and record to CSV, drive outputs, and see the raw CAN traffic. Runs on Windows, macOS and Linux.
 
-![Hardware Manager](docs/images/hardware_manager.png)
+![Hardware Manager](hardware_manager.png)
 
 ## Download
 
